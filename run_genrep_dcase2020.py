@@ -30,6 +30,7 @@ parser.add_argument('--temporal_pooling', action="store_true", default=False, he
 parser.add_argument('--spectral_pooling', action="store_true", default=False, help='Spectral pooling or not')
 parser.add_argument('--audio_length', type=int, default=160000, help='Audio length')
 parser.add_argument('--save_path', type=str, default='train_features', help='path to save results')
+parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cpu', 'mps', 'cuda'], help='Device to run inference on')
 
 # ======== distance matrix ========
 # original
@@ -47,18 +48,18 @@ def calc_dist_matrix(x, y, bs=16):
     """Calculate Euclidean distance matrix with torch.tensor"""
     if bs > x.shape[0]:
         bs = x.shape[0]
-    dist_matrices = torch.zeros(x.size(0), y.size(0))
+    dist_matrices = torch.zeros(x.size(0), y.size(0), device=x.device, dtype=x.dtype)
     d = x.size(1)
     for i in range(y.shape[0]):
         m = 1
-        dist_x_list = torch.zeros(x.size(0))
+        dist_x_list = torch.zeros(x.size(0), device=x.device, dtype=x.dtype)
         x_batch = x.size(0)//bs + 1 if x.size(0) % bs != 0 else x.size(0)//bs
         for j in range(x_batch):
             x_i = x[j*bs:j*bs+bs]
             n = x_i.size(0)
             x_i = x_i.unsqueeze(1).expand(n, m, d) # 16, 1, 768
             y_i = y[i].unsqueeze(0).expand(n, m, d)
-            dist_matrix = torch.sqrt(torch.pow(x_i - y_i, 2).sum(2))
+            dist_matrix = torch.sqrt(torch.clamp(torch.pow(x_i - y_i, 2).sum(2), min=0.0))
             dist_x_list[j*bs:j*bs+bs] = dist_matrix.reshape(-1)
         dist_matrices[:, i] = dist_x_list
     return dist_matrices
@@ -84,6 +85,7 @@ top_k = args.top_k
 batch_size = args.batch_size
 temporal_pooling = args.temporal_pooling
 spectral_pooling = args.spectral_pooling
+pooling_feature = None
 if temporal_pooling:
     pooling_feature = "temporal"
 elif spectral_pooling:
@@ -124,6 +126,12 @@ if dataset_name == "dcase2020":
     test_machine_list=test_data["machine_names"]
     test_source_list=None
 
+if len(train_data["file_list"]) == 0 or len(test_data["file_list"]) == 0:
+    raise FileNotFoundError(
+        "No DCASE2020 wav files were found. Check the dcase2020_* paths in data_config.yaml "
+        "and make sure the dataset is placed relative to this repository."
+    )
+
 train_class_ids = np.array(train_data['file_attrs'])
 test_class_ids = np.array(test_data['file_attrs'])
         
@@ -144,7 +152,9 @@ if model_name.startswith("beats"):
         ckpt_path = f"{pt_model_dir}/BEATs_iter3_finetuned_on_AS2M_cpt1.pt"
     elif model_name == "beats_iter3_ft2":
         ckpt_path = f"{pt_model_dir}/BEATs_iter3_finetuned_on_AS2M_cpt2.pt"
-    checkpoint = torch.load(ckpt_path)
+    if not os.path.exists(ckpt_path) or os.path.getsize(ckpt_path) == 0:
+        raise FileNotFoundError(f"BEATs checkpoint is missing or empty: {ckpt_path}")
+    checkpoint = torch.load(ckpt_path, map_location="cpu")
 
     cfg = BEATsConfig(checkpoint['cfg'])
     model = BEATs(cfg)
@@ -155,7 +165,7 @@ elif model_name == "beats_tokenizer":
     from beats.Tokenizers import TokenizersConfig, Tokenizers
 
     # load the pre-trained checkpoints
-    checkpoint = torch.load(f'{pt_model_dir}/Tokenizer_iter3_plus_AS2M.pt')
+    checkpoint = torch.load(f'{pt_model_dir}/Tokenizer_iter3_plus_AS2M.pt', map_location="cpu")
 
     cfg = TokenizersConfig(checkpoint['cfg'])
     model = Tokenizers(cfg)
@@ -164,7 +174,44 @@ elif model_name == "beats_tokenizer":
 print(sum([p.numel() for p in model.parameters() if p.requires_grad]))
 
 
-device = "cuda"
+def resolve_device(device_arg):
+    mps_available = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    if device_arg == "auto":
+        if torch.cuda.is_available():
+            return "cuda"
+        if mps_available:
+            return "mps"
+        return "cpu"
+    if device_arg == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available on this machine.")
+    if device_arg == "mps" and not mps_available:
+        raise RuntimeError("MPS is not available on this machine.")
+    return device_arg
+
+
+def clear_device_cache(device_name):
+    if device_name == "cuda":
+        torch.cuda.empty_cache()
+    elif device_name == "mps" and hasattr(torch, "mps"):
+        torch.mps.empty_cache()
+
+
+def strip_mps_incompatible_weight_norm(model, device_name):
+    if device_name != "mps":
+        return
+    pos_conv = getattr(getattr(model, "encoder", None), "pos_conv", None)
+    if isinstance(pos_conv, torch.nn.Sequential) and len(pos_conv) > 0:
+        conv = pos_conv[0]
+        try:
+            torch.nn.utils.remove_weight_norm(conv, name="weight")
+            print("Removed weight_norm from BEATs positional convolution for MPS compatibility.")
+        except ValueError:
+            pass
+
+
+device = resolve_device(args.device)
+print(f"device used: {device}")
+strip_mps_incompatible_weight_norm(model, device)
 model.to(device)
 model.eval()
 
@@ -255,7 +302,7 @@ for class_name in machine_names:
                 train_out_layers = [f_layer[0].transpose(0, 1).mean(1).cpu().unsqueeze(0) for f_layer in attns][1:] # skip the first pass: 12, bs, 496, 768 -> 12, bs, 768
             train_feature_layers.append(torch.cat(train_out_layers, 0))
             
-        torch.cuda.empty_cache()
+        clear_device_cache(device)
         train_feature_layers = torch.cat(train_feature_layers, 1).flatten(2)
         print(f"train_all_lasts.size(): {train_feature_layers.size()}")
         # save extracted feature
@@ -301,7 +348,7 @@ for class_name in machine_names:
                 test_out_layers = [f_layer[0].transpose(0, 1).mean(1).cpu().unsqueeze(0) for f_layer in attns][1:] # skip the first pass: 12, bs, 496, 768 -> 12, bs, 768
             test_feature_layers.append(torch.cat(test_out_layers, 0))
             
-        torch.cuda.empty_cache()
+        clear_device_cache(device)
 
         test_feature_layers = torch.cat(test_feature_layers, 1).flatten(2)
         print(f"test_all_lasts.size(): {test_feature_layers.size()}")

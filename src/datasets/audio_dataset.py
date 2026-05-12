@@ -102,8 +102,13 @@ class AudioDataset(Dataset):
         if sr != 16000:
             raise ValueError(f"Sample rate is not 16kHz: {sr}")
 
+        if wave.ndim == 2 and wave.size(0) > 1:
+            wave = wave.mean(dim=0)
+        else:
+            wave = wave.squeeze()
+
         if self.audio_length is not None:
-            wave = self.adjust_size(wave.squeeze(), self.audio_length)
+            wave = self.adjust_size(wave, self.audio_length)
 
         return {
             "input": wave, # some are not 10 secs

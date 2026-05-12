@@ -6,6 +6,7 @@ import time
 from tqdm import tqdm
 from scipy.stats import hmean
 from src.datasets.prepare_dcase2023 import get_dcase2023
+from src.datasets.prepare_dcase2026 import get_dcase2026
 from src.datasets.audio_dataset import AudioDataset
 
 import torch 
@@ -14,15 +15,36 @@ from sklearn.metrics import roc_auc_score, roc_curve, precision_recall_curve
 
 import argparse
 
+DCASE2026_OFFICIAL_BASELINES = {
+    "data_renameEmu_MAHALA": {
+        "ToyCarEmu": {"auc_source": 0.6949, "auc_target": 0.6662, "pauc": 0.5347},
+        "ToyCar": {"auc_source": 0.7728, "auc_target": 0.5317, "pauc": 0.5825},
+        "bearingEmu": {"auc_source": 0.6592, "auc_target": 0.6228, "pauc": 0.6042},
+        "fan": {"auc_source": 0.6000, "auc_target": 0.4509, "pauc": 0.5229},
+        "gearboxEmu": {"auc_source": 0.7448, "auc_target": 0.5274, "pauc": 0.5397},
+        "sliderEmu": {"auc_source": 0.6636, "auc_target": 0.4918, "pauc": 0.5036},
+        "valveEmu": {"auc_source": 0.5660, "auc_target": 0.5650, "pauc": 0.5020},
+    },
+    "data_renameEmu_MSE": {
+        "ToyCarEmu": {"auc_source": 0.6962, "auc_target": 0.6120, "pauc": 0.5589},
+        "ToyCar": {"auc_source": 0.7562, "auc_target": 0.3787, "pauc": 0.5403},
+        "bearingEmu": {"auc_source": 0.6234, "auc_target": 0.5956, "pauc": 0.5985},
+        "fan": {"auc_source": 0.6145, "auc_target": 0.4694, "pauc": 0.5333},
+        "gearboxEmu": {"auc_source": 0.6823, "auc_target": 0.4978, "pauc": 0.5294},
+        "sliderEmu": {"auc_source": 0.6725, "auc_target": 0.4505, "pauc": 0.5038},
+        "valveEmu": {"auc_source": 0.6774, "auc_target": 0.6878, "pauc": 0.5508},
+    },
+}
+
 parser = argparse.ArgumentParser()
-parser.add_argument('--model_name', type=str, default="ast", help='ast or beats')
+parser.add_argument('--model_name', type=str, default="beats_ft1", help='ast or beats')
 parser.add_argument('--train_pct', type=float, default=1, help='path to save results')
-parser.add_argument('--pretrained_model_dir', type=str, default="../transformer-ssl-asd/beats", help='path to saved models')
-parser.add_argument('--dataset_name', type=str, default='dcase2023')
+parser.add_argument('--pretrained_model_dir', type=str, default=".", help='path to saved models')
+parser.add_argument('--dataset_name', type=str, default='dcase2026')
 parser.add_argument('--eval_split', type=str, default="test", help='Include test set')
-parser.add_argument('--train_split', type=str, default="add", help='train, add, or train+add')
+parser.add_argument('--train_split', type=str, default="train", help='train, add, or train+add')
 parser.add_argument('--top_k', type=int, default=1, help='Top k')
-parser.add_argument('--batch_size', type=int, default=32, help='Batch size')
+parser.add_argument('--batch_size', type=int, default=8, help='Batch size')
 parser.add_argument('--temporal_pooling', action="store_true", default=False, help='Temporal pooling or not')
 parser.add_argument('--spectral_pooling', action="store_true", default=False, help='Spectral pooling or not')
 parser.add_argument('--audio_length', type=int, default=160000, help='Audio length')
@@ -30,6 +52,8 @@ parser.add_argument('--save_path', type=str, default='train_features', help='pat
 parser.add_argument('--n_mix_support', type=int, default=None, help='Number of support samples to mix')
 parser.add_argument('--alpha', type=float, default=0.90, help='Alpha value for mixup')
 parser.add_argument('--save_official', action="store_true", default=False, help='Save official submission files')
+parser.add_argument('--machines', nargs='*', default=None, help='Optional machine names to run')
+parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cpu', 'mps', 'cuda'], help='Device to run inference on')
 
 args = parser.parse_args()
 model_name = args.model_name
@@ -60,9 +84,17 @@ log_condition = f'DNASD_model_name{model_name}_topk{top_k}_trainsplit{train_spli
 save_dir = f"out/{dataset_name}_test/patch_diff_{model_name}/{log_condition}/log_{time.strftime('%Y%m%d-%H%M%S')}"
 os.makedirs(save_dir, exist_ok=True)
 
-datasets = get_dcase2023(train_split)
+if dataset_name == "dcase2026":
+    datasets = get_dcase2026(train_split)
+else:
+    datasets = get_dcase2023(train_split)
 train_data = datasets['train']
 test_data = datasets[eval_split]
+if len(train_data["file_list"]) == 0 or len(test_data["file_list"]) == 0:
+    raise FileNotFoundError(
+        f"No {dataset_name} wav files were found. Check the {dataset_name}_* paths in data_config.yaml "
+        "and make sure the dataset is placed relative to this repository."
+    )
 
 train_file_attrs = np.array(train_data['file_attrs'])
 train_machine_names = np.array(train_data['machine_names'])
@@ -84,7 +116,9 @@ if model_name.startswith("beats"):
         ckpt_path = f"{pt_model_dir}/BEATs_iter3_finetuned_on_AS2M_cpt1.pt"
     elif model_name == "beats_iter3_ft2":
         ckpt_path = f"{pt_model_dir}/BEATs_iter3_finetuned_on_AS2M_cpt2.pt"
-    checkpoint = torch.load(ckpt_path)
+    if not os.path.exists(ckpt_path) or os.path.getsize(ckpt_path) == 0:
+        raise FileNotFoundError(f"BEATs checkpoint is missing or empty: {ckpt_path}")
+    checkpoint = torch.load(ckpt_path, map_location="cpu")
 
     cfg = BEATsConfig(checkpoint['cfg'])
     model = BEATs(cfg)
@@ -95,7 +129,7 @@ elif model_name == "beats_tokenizer":
     from beats.Tokenizers import TokenizersConfig, Tokenizers
 
     # load the pre-trained checkpoints
-    checkpoint = torch.load(f'{pt_model_dir}/Tokenizer_iter3_plus_AS2M.pt')
+    checkpoint = torch.load(f'{pt_model_dir}/Tokenizer_iter3_plus_AS2M.pt', map_location="cpu")
 
     cfg = TokenizersConfig(checkpoint['cfg'])
     model = Tokenizers(cfg)
@@ -120,7 +154,7 @@ def calc_dist_matrix(x, y):
     """Efficient Euclidean distance matrix calculation using broadcasting"""
     x_norm = (x**2).sum(dim=1, keepdim=True)  # Shape: (N, 1)
     y_norm = (y**2).sum(dim=1, keepdim=True).T  # Shape: (1, M)
-    dist_matrix = torch.sqrt(x_norm + y_norm - 2 * x @ y.T)  # Shape: (N, M)
+    dist_matrix = torch.sqrt(torch.clamp(x_norm + y_norm - 2 * x @ y.T, min=0.0))  # Shape: (N, M)
     return dist_matrix
 
 # ======== evaluation function ========
@@ -135,7 +169,97 @@ def eval_score(gt_list, scores):
     return img_roc_auc, pauc, f1_scores[idx]
 
 
-device = "cuda"
+def compute_global_official_score(df):
+    metric_columns = ["auc_source", "auc_target", "pauc"]
+    metric_values = df[metric_columns].to_numpy().reshape(-1)
+    return hmean(metric_values)
+
+
+def export_dcase2026_official_comparison(best_each_machine, save_dir, suffix=""):
+    if dataset_name != "dcase2026":
+        return
+
+    ours = best_each_machine[["machine", "auc_source", "auc_target", "pauc", "official_score"]].copy()
+    overall_rows = []
+    machine_rows = []
+
+    for baseline_name, metrics in DCASE2026_OFFICIAL_BASELINES.items():
+        baseline_df = pd.DataFrame(
+            [{"machine": machine_name, **metric_dict} for machine_name, metric_dict in metrics.items()]
+        ).sort_values("machine").reset_index(drop=True)
+        baseline_official_score = compute_global_official_score(baseline_df)
+        baseline_df["official_score"] = baseline_official_score
+
+        merged = ours.merge(baseline_df, on="machine", suffixes=("_ours", "_baseline"))
+        merged["baseline_name"] = baseline_name
+        merged["delta_auc_source"] = merged["auc_source_ours"] - merged["auc_source_baseline"]
+        merged["delta_auc_target"] = merged["auc_target_ours"] - merged["auc_target_baseline"]
+        merged["delta_pauc"] = merged["pauc_ours"] - merged["pauc_baseline"]
+        merged["delta_official_score"] = merged["official_score_ours"] - merged["official_score_baseline"]
+        machine_rows.append(merged)
+
+        overall_rows.append({
+            "baseline_name": baseline_name,
+            "our_official_score": compute_global_official_score(ours),
+            "baseline_official_score": baseline_official_score,
+            "delta_official_score": compute_global_official_score(ours) - baseline_official_score,
+            "our_auc_source_hmean": hmean(ours["auc_source"]),
+            "baseline_auc_source_hmean": hmean(baseline_df["auc_source"]),
+            "our_auc_target_hmean": hmean(ours["auc_target"]),
+            "baseline_auc_target_hmean": hmean(baseline_df["auc_target"]),
+            "our_pauc_hmean": hmean(ours["pauc"]),
+            "baseline_pauc_hmean": hmean(baseline_df["pauc"]),
+        })
+
+    machine_comparison = pd.concat(machine_rows, ignore_index=True)
+    overall_comparison = pd.DataFrame(overall_rows)
+
+    print("DCASE 2026 official baseline comparison")
+    print(overall_comparison)
+
+    suffix_part = f"_{suffix}" if suffix else ""
+    machine_comparison.to_csv(f"{save_dir}/official_baseline_machine_comparison{suffix_part}.csv", index=False)
+    overall_comparison.to_csv(f"{save_dir}/official_baseline_overall_comparison{suffix_part}.csv", index=False)
+
+
+def resolve_device(device_arg):
+    mps_available = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    if device_arg == "auto":
+        if torch.cuda.is_available():
+            return "cuda"
+        if mps_available:
+            return "mps"
+        return "cpu"
+    if device_arg == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available on this machine.")
+    if device_arg == "mps" and not mps_available:
+        raise RuntimeError("MPS is not available on this machine.")
+    return device_arg
+
+
+def clear_device_cache(device_name):
+    if device_name == "cuda":
+        torch.cuda.empty_cache()
+    elif device_name == "mps" and hasattr(torch, "mps"):
+        torch.mps.empty_cache()
+
+
+def strip_mps_incompatible_weight_norm(model, device_name):
+    if device_name != "mps":
+        return
+    pos_conv = getattr(getattr(model, "encoder", None), "pos_conv", None)
+    if isinstance(pos_conv, torch.nn.Sequential) and len(pos_conv) > 0:
+        conv = pos_conv[0]
+        try:
+            torch.nn.utils.remove_weight_norm(conv, name="weight")
+            print("Removed weight_norm from BEATs positional convolution for MPS compatibility.")
+        except ValueError:
+            pass
+
+
+device = resolve_device(args.device)
+print(f"device used: {device}")
+strip_mps_incompatible_weight_norm(model, device)
 model.to(device)
 model.eval()
 
@@ -146,6 +270,10 @@ from sklearn.preprocessing import LabelEncoder
 
 # ======= Evaluation =======
 machine_names = np.unique(train_data["machine_names"])
+if args.machines is not None:
+    machine_names = np.array([machine for machine in machine_names if machine in args.machines])
+if len(machine_names) == 0:
+    raise ValueError(f"No machines selected. Available machines: {np.unique(train_data['machine_names'])}")
 print(f'machine names: {machine_names}')
 
 for class_name in machine_names:
@@ -171,6 +299,11 @@ for class_name in machine_names:
     label_encoder = LabelEncoder()
     label_encoder.fit(all_attrs)
     train_class_ids = label_encoder.transform(train_class_ids_machine)
+    train_source_mask = np.array(train_dataset.source_list) == "source"
+    train_source_indexes = torch.from_numpy(np.where(train_source_mask)[0])
+    train_target_indexes = torch.from_numpy(np.where(~train_source_mask)[0])
+    if len(train_source_indexes) == 0 or len(train_target_indexes) == 0:
+        raise ValueError(f"{class_name} requires both source and target train samples.")
 
     class_tensor = torch.from_numpy(train_class_ids)
     unique_class_tensor = torch.unique(class_tensor)
@@ -211,7 +344,7 @@ for class_name in machine_names:
                 train_out_layers = [f_layer[0].transpose(0, 1).mean(1).cpu().unsqueeze(0) for f_layer in attns][1:] # skip the first pass: 12, bs, 496, 768 -> 12, bs, 768
             train_feature_layers.append(torch.cat(train_out_layers, 0))
             
-        torch.cuda.empty_cache()
+        clear_device_cache(device)
         train_feature_layers = torch.cat(train_feature_layers, 1).flatten(2)
         print(f"train_all_lasts.size(): {train_feature_layers.size()}")
         # save extracted feature
@@ -257,7 +390,7 @@ for class_name in machine_names:
                 test_out_layers = [f_layer[0].transpose(0, 1).mean(1).cpu().unsqueeze(0) for f_layer in attns][1:] # skip the first pass: 12, bs, 496, 768 -> 12, bs, 768
             test_feature_layers.append(torch.cat(test_out_layers, 0))
             
-        torch.cuda.empty_cache()
+        clear_device_cache(device)
 
         test_feature_layers = torch.cat(test_feature_layers, 1).flatten(2)
         print(f"test_all_lasts.size(): {test_feature_layers.size()}")
@@ -276,10 +409,10 @@ for class_name in machine_names:
             gt_list.extend(y.cpu().detach().numpy())
 
     root_path = "./"
-    if eval_split == 'test':
+    if dataset_name == "dcase2023" and eval_split == 'test':
         gt_list = np.array(pd.read_csv(root_path + 'dcase2023_task2_evaluator/ground_truth_data/ground_truth_' + class_name + '_section_00_test.csv', header=None).iloc[:, 1] == 1)
         source_list_machine = np.array(pd.read_csv(root_path + 'dcase2023_task2_evaluator/ground_truth_domain/ground_truth_' + class_name + '_section_00_test.csv', header=None).iloc[:, 1] == 0)
-    elif eval_split == 'valid':
+    else:
         machine_list = np.array(test_data['machine_names'])
         source_list = np.array(test_data['source_list'])
         source_list_machine = source_list[machine_list == class_name].reshape(-1)
@@ -298,9 +431,13 @@ for class_name in machine_names:
         print(f' layer {num_layer+1}')
 
         augmented_target_samples = []
+        source_memory_indexes = train_source_indexes
+        target_memory_indexes = train_target_indexes
         if n_mix_support is not None:
-            source_train_features = train_all_lasts[:990]
-            target_train_features = train_all_lasts[990:]
+            source_train_features = train_all_lasts[train_source_indexes]
+            target_train_features = train_all_lasts[train_target_indexes]
+            n_mix = min(n_mix_support, source_train_features.size(0))
+            original_train_size = train_all_lasts.size(0)
 
             # Compute distance matrix between target and source features
             ST_dist_matrix = calc_dist_matrix(
@@ -309,7 +446,7 @@ for class_name in machine_names:
             )
 
             # Get top-k nearest source features for each target feature
-            topk_values, topk_indexes = torch.topk(ST_dist_matrix, k=n_mix_support, dim=1, largest=False)
+            topk_values, topk_indexes = torch.topk(ST_dist_matrix, k=n_mix, dim=1, largest=False)
 
             # Perform mixup augmentation
             for i, topk_index in enumerate(topk_indexes):
@@ -322,20 +459,23 @@ for class_name in machine_names:
             print(f"augmented_target_samples: {augmented_target_samples.size()}")
 
             train_all_lasts = torch.cat([train_all_lasts, augmented_target_samples], dim=0)
+            augmented_indexes = torch.arange(original_train_size, train_all_lasts.size(0))
+            target_memory_indexes = torch.cat([target_memory_indexes, augmented_indexes], dim=0)
 
         dist_matrix = calc_dist_matrix(torch.flatten(test_all_lasts, 1),
                                     torch.flatten(train_all_lasts, 1))
         
         # create source and target memory banks
-        source_dist = dist_matrix[:, :990]       
-        target_dist = dist_matrix[:, 990:]
+        source_dist = dist_matrix[:, source_memory_indexes]
+        target_dist = dist_matrix[:, target_memory_indexes]
         print(f"source_dist.size(): {source_dist.size()}")
         print(f"target_dist.size(): {target_dist.size()}")
 
         # implement soft scoring
         topk_value_source, topk_index_source = torch.topk(source_dist, k=top_k, dim=1, largest=False)
         topk_value_target, topk_index_target = torch.topk(target_dist, k=top_k, dim=1, largest=False)
-        topk_index_target = topk_index_target + 990
+        topk_index_source = source_memory_indexes[topk_index_source]
+        topk_index_target = target_memory_indexes[topk_index_target]
 
         topk_indexes = torch.cat([topk_index_source, topk_index_target], 1)
         value_source = torch.mean(topk_value_source, 1).cpu().detach().numpy()
@@ -480,7 +620,7 @@ for class_name in machine_names:
 
         # ======== create challenge submission files ========
         # use layer 5 for anomaly detection
-        if save_official:
+        if save_official and dataset_name == "dcase2023":
             sub_path_sb = f'./dcase2023_task2_evaluator/teams/submission/team_GenRep_{model_name}_pooling{pooling_feature}_n_mix_support{n_mix_support}_alpha{alpha}_single_best'
             sub_path_mb = f'./dcase2023_task2_evaluator/teams/submission/team_GenRep_{model_name}_pooling{pooling_feature}_n_mix_support{n_mix_support}_alpha{alpha}_machine_best'
             if not os.path.exists(sub_path_sb):
@@ -514,7 +654,7 @@ for class_name in machine_names:
                 best_score = official_score
                 best_layer = num_layer+1
 
-    if save_official:
+    if save_official and dataset_name == "dcase2023":
         # save file
         print(f'best layer: {best_layer}')
         print(f'best score: {best_score}')
@@ -540,11 +680,12 @@ for class_name in machine_names:
 df_test = df_log.reset_index(drop=True)
 columns = df_test.columns
 df_avg = df_test.groupby('layer')[columns[2:]].agg(hmean)
-df_avg['oc'] = df_avg[['auc_source', 'auc_target', 'pauc']].agg(hmean, axis=1) # just in case
+df_avg['official_score'] = df_test.groupby('layer').apply(compute_global_official_score)
+df_avg['oc'] = df_avg['official_score']
 print(df_avg)
 
 print(f'BEST LAYER WISE SCORE')
-best_layer_wise = df_avg['oc'].argmax()+1 # index + 1 to get the layer
+best_layer_wise = df_avg['official_score'].argmax()+1 # index + 1 to get the layer
 machine_layer_wise = df_test[df_test['layer'] == best_layer_wise][['machine', 'auc', 'pauc', 'auc_source', 'auc_target', 'official_score']]
 print(machine_layer_wise)
 
@@ -557,8 +698,14 @@ best_each_machine = df_test.loc[df_test.groupby('machine')['official_score'].idx
 print(best_each_machine)
 
 print(f'FINAL BEST SCORE')
-final_best_score = pd.DataFrame(best_each_machine[['auc_source', 'auc_target', 'pauc', 'official_score']].agg(hmean)).T
+final_best_score = pd.DataFrame([{
+    'auc_source': hmean(best_each_machine['auc_source']),
+    'auc_target': hmean(best_each_machine['auc_target']),
+    'pauc': hmean(best_each_machine['pauc']),
+    'official_score': compute_global_official_score(best_each_machine),
+}])
 print(final_best_score)
+export_dcase2026_official_comparison(best_each_machine, save_dir)
 
 df_log.to_csv(f'{save_dir}/result.csv', index=False)
 df_avg.to_csv(f'{save_dir}/df_avg.csv', index=False)
@@ -571,11 +718,12 @@ final_best_score.to_csv(f'{save_dir}/final_best_score.csv', index=False)
 df_test = df_log_wo_norm.reset_index(drop=True)
 columns = df_test.columns
 df_avg = df_test.groupby('layer')[columns[2:]].agg(hmean)
-df_avg['oc'] = df_avg[['auc_source', 'auc_target', 'pauc']].agg(hmean, axis=1) # just in case
+df_avg['official_score'] = df_test.groupby('layer').apply(compute_global_official_score)
+df_avg['oc'] = df_avg['official_score']
 print(df_avg)
 
 print(f'BEST LAYER WISE SCORE')
-best_layer_wise = df_avg['oc'].argmax()+1 # index + 1 to get the layer
+best_layer_wise = df_avg['official_score'].argmax()+1 # index + 1 to get the layer
 machine_layer_wise = df_test[df_test['layer'] == best_layer_wise][['machine', 'auc', 'pauc', 'auc_source', 'auc_target', 'official_score']]
 print(machine_layer_wise)
 
@@ -588,8 +736,14 @@ best_each_machine = df_test.loc[df_test.groupby('machine')['official_score'].idx
 print(best_each_machine)
 
 print(f'FINAL BEST SCORE')
-final_best_score = pd.DataFrame(best_each_machine[['auc_source', 'auc_target', 'pauc', 'official_score']].agg(hmean)).T
+final_best_score = pd.DataFrame([{
+    'auc_source': hmean(best_each_machine['auc_source']),
+    'auc_target': hmean(best_each_machine['auc_target']),
+    'pauc': hmean(best_each_machine['pauc']),
+    'official_score': compute_global_official_score(best_each_machine),
+}])
 print(final_best_score)
+export_dcase2026_official_comparison(best_each_machine, save_dir, suffix="wo_norm")
 
 df_log_wo_norm.to_csv(f'{save_dir}/result_wo_norm.csv', index=False)
 

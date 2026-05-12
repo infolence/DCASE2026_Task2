@@ -8,6 +8,29 @@ Pytorch implementation of Deep Generic Representations for Domain-Generalized An
 
 3. Download pre-trained weights of BEATs from https://github.com/microsoft/unilm/tree/master/beats and place them in a pre-trained directory.
 
+### Apple Silicon (MacBook Pro / M-series)
+This repo can run on Apple Silicon through PyTorch MPS acceleration.
+
+1. Create a clean Python environment (Python 3.10 or 3.11 recommended).
+2. Install the Apple Silicon PyTorch build first:
+```bash
+pip install torch==2.1.2 torchaudio==2.1.2
+```
+3. Install the remaining dependencies:
+```bash
+pip install -r requirements.txt
+```
+4. Run with automatic device selection or force MPS explicitly:
+```bash
+python run_genrep_dcase2023.py --device auto ...
+python run_genrep_dcase2023.py --device mps ...
+```
+
+Notes:
+- `--device auto` now prefers `cuda`, then `mps`, then `cpu`.
+- BEATs fbank extraction is kept on CPU for compatibility, while the encoder runs on MPS.
+- If you hit memory pressure on your Mac, reduce `--batch_size` first, for example `--batch_size 2` or `--batch_size 4`.
+
 ## Domain-shift experiment on DCASE2023T2 Eval set.
 Run GenRep using MemMixup with Ks=990 (best performance).
 ```
