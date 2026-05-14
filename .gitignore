@@ -1,3 +1,9 @@
 __pycache__
 out/
 train_features*
+external/
+pretrained/
+*.pt
+*.pth
+*.ckpt
+*.safetensors

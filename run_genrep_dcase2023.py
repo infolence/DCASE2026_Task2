@@ -1,5 +1,6 @@
 import pickle
 import os
+import sys
 import numpy as np
 import pandas as pd
 import time
@@ -54,6 +55,10 @@ parser.add_argument('--alpha', type=float, default=0.90, help='Alpha value for m
 parser.add_argument('--save_official', action="store_true", default=False, help='Save official submission files')
 parser.add_argument('--machines', nargs='*', default=None, help='Optional machine names to run')
 parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cpu', 'mps', 'cuda'], help='Device to run inference on')
+parser.add_argument('--ced_model_path', type=str, default=None, help='Hugging Face path or local directory for CED models')
+parser.add_argument('--use_source_graph', action="store_true", default=False, help='Enhance source memory bank with one-step KNN graph smoothing')
+parser.add_argument('--graph_k', type=int, default=5, help='Number of source KNN neighbors for source graph memory enhancement')
+parser.add_argument('--graph_alpha', type=float, default=0.2, help='Graph smoothing strength for source memory enhancement')
 
 args = parser.parse_args()
 model_name = args.model_name
@@ -81,6 +86,8 @@ alpha = args.alpha
 save_official = args.save_official
 
 log_condition = f'DNASD_model_name{model_name}_topk{top_k}_trainsplit{train_split}_evalsplit{eval_split}_pooling{pooling_feature}_n_mix_support{n_mix_support}_alpha{alpha}'
+if args.use_source_graph:
+    log_condition += f'_sourcegraph_k{args.graph_k}_alpha{args.graph_alpha}'
 save_dir = f"out/{dataset_name}_test/patch_diff_{model_name}/{log_condition}/log_{time.strftime('%Y%m%d-%H%M%S')}"
 os.makedirs(save_dir, exist_ok=True)
 
@@ -101,6 +108,7 @@ train_machine_names = np.array(train_data['machine_names'])
         
 # ======== model ========
 print(f'model name used: {model_name}')
+feature_extractor = None
 if model_name.startswith("beats"):
     import torch
     from beats.BEATs import BEATs, BEATsConfig
@@ -135,6 +143,58 @@ elif model_name == "beats_tokenizer":
     model = Tokenizers(cfg)
     model.load_state_dict(checkpoint['model'])
 
+elif model_name.startswith("ced"):
+    try:
+        import transformers
+        from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
+    except ImportError as exc:
+        raise ImportError(
+            "CED models require transformers. Install it with: pip install -U transformers safetensors"
+        ) from exc
+    transformers_major = int(transformers.__version__.split(".", 1)[0])
+    if transformers_major >= 5:
+        raise RuntimeError(
+            f"transformers {transformers.__version__} is installed, but this project uses torch {torch.__version__}. "
+            "Please install a 4.x release: pip install 'transformers>=4.40,<5' safetensors"
+        )
+
+    ced_model_path = args.ced_model_path or pt_model_dir
+    if ced_model_path == ".":
+        ced_model_path = os.path.join("pretrained", model_name.replace("_", "-"))
+    if not os.path.exists(ced_model_path) and "/" not in ced_model_path:
+        raise FileNotFoundError(
+            f"CED model path was not found: {ced_model_path}. "
+            "Download it first, for example: hf download mispeech/ced-tiny --local-dir pretrained/ced-tiny"
+        )
+    print(f"CED model path used: {ced_model_path}")
+    feature_extractor = AutoFeatureExtractor.from_pretrained(ced_model_path, trust_remote_code=True)
+    model = AutoModelForAudioClassification.from_pretrained(ced_model_path, trust_remote_code=True)
+
+elif model_name.startswith("m2d"):
+    m2d_model_path = pt_model_dir
+    if os.path.isdir(m2d_model_path):
+        m2d_model_path = os.path.join(m2d_model_path, "checkpoint-30.pth")
+    if not os.path.exists(m2d_model_path):
+        raise FileNotFoundError(f"M2D checkpoint is missing: {m2d_model_path}")
+    m2d_repo_path = os.path.join(os.getcwd(), "external", "m2d")
+    if not os.path.exists(os.path.join(m2d_repo_path, "examples", "portable_m2d.py")):
+        raise FileNotFoundError(
+            "M2D loader was not found. Clone it with: git clone https://github.com/nttcslab/m2d.git external/m2d"
+        )
+    sys.path.insert(0, m2d_repo_path)
+    try:
+        from examples.portable_m2d import PortableM2D
+    except ImportError as exc:
+        raise ImportError(
+            "M2D requires timm, nnAudio, and einops. Install them with: "
+            "pip install timm==0.4.5 nnAudio einops torchvision==0.16.2"
+        ) from exc
+    print(f"M2D checkpoint used: {m2d_model_path}")
+    model = PortableM2D(m2d_model_path)
+
+else:
+    raise ValueError(f"Unsupported model_name: {model_name}")
+
 print(sum([p.numel() for p in model.parameters() if p.requires_grad]))
 
 
@@ -156,6 +216,45 @@ def calc_dist_matrix(x, y):
     y_norm = (y**2).sum(dim=1, keepdim=True).T  # Shape: (1, M)
     dist_matrix = torch.sqrt(torch.clamp(x_norm + y_norm - 2 * x @ y.T, min=0.0))  # Shape: (N, M)
     return dist_matrix
+
+
+def build_source_graph_memory(H_s, k_graph=5, alpha=0.2, use_cosine=True):
+    """Build a source-only KNN graph and apply one-step parameter-free smoothing."""
+    if H_s.dim() < 2:
+        raise ValueError(f"H_s must have at least 2 dimensions, got shape {tuple(H_s.shape)}")
+    if not 0 <= alpha <= 1:
+        raise ValueError(f"graph_alpha must be in [0, 1], got {alpha}")
+
+    original_shape = H_s.shape
+    H_s_flat = torch.flatten(H_s, 1)
+    num_nodes = H_s_flat.size(0)
+    if num_nodes == 0:
+        raise ValueError("H_s must contain at least one source node.")
+    if num_nodes == 1 or k_graph <= 0:
+        return H_s.clone(), torch.eye(num_nodes, device=H_s.device, dtype=H_s.dtype)
+
+    k_graph = min(k_graph, num_nodes - 1)
+    if use_cosine:
+        graph_features = torch.nn.functional.normalize(H_s_flat, p=2, dim=1)
+        similarity = graph_features @ graph_features.T
+    else:
+        similarity = -calc_dist_matrix(H_s_flat, H_s_flat)
+
+    similarity = similarity.clone()
+    similarity.fill_diagonal_(-torch.inf)
+    knn_indexes = torch.topk(similarity, k=k_graph, dim=1, largest=True).indices
+
+    adjacency = torch.zeros(num_nodes, num_nodes, device=H_s.device, dtype=H_s.dtype)
+    adjacency.scatter_(1, knn_indexes, 1.0)
+    adjacency = ((adjacency + adjacency.T) > 0).to(dtype=H_s.dtype)
+    adjacency = adjacency + torch.eye(num_nodes, device=H_s.device, dtype=H_s.dtype)
+
+    degree = adjacency.sum(dim=1).clamp_min(torch.finfo(H_s.dtype).eps)
+    degree_inv_sqrt = degree.pow(-0.5)
+    A_norm = degree_inv_sqrt[:, None] * adjacency * degree_inv_sqrt[None, :]
+
+    H_s_graph_flat = (1 - alpha) * H_s_flat + alpha * (A_norm @ H_s_flat)
+    return H_s_graph_flat.reshape(original_shape), A_norm
 
 # ======== evaluation function ========
 def eval_score(gt_list, scores):
@@ -257,6 +356,99 @@ def strip_mps_incompatible_weight_norm(model, device_name):
             pass
 
 
+def is_ced_model(model_name):
+    return model_name.startswith("ced")
+
+
+def is_m2d_model(model_name):
+    return model_name.startswith("m2d")
+
+
+def pool_token_features(features, pooling_feature, model_name):
+    bs = features.size(0)
+    if is_m2d_model(model_name):
+        if pooling_feature == "temporal":
+            return features.mean(1)
+        return features.mean(1)
+
+    if is_ced_model(model_name):
+        if pooling_feature == "temporal":
+            freq_bins = 4
+            if features.size(1) % freq_bins != 0:
+                return features.mean(1)
+            return features.reshape(bs, freq_bins, -1, features.size(-1)).mean(2).flatten(1)
+        if pooling_feature == "spectral":
+            freq_bins = 4
+            if features.size(1) % freq_bins != 0:
+                return features.mean(1)
+            return features.reshape(bs, freq_bins, -1, features.size(-1)).mean(1).flatten(1)
+        return features.mean(1)
+
+    if pooling_feature == "temporal":
+        return features.reshape(bs, 62, 8, -1).mean(1)
+    if pooling_feature == "spectral":
+        return features.reshape(bs, 62, 8, -1).mean(2)
+    return features.mean(1)
+
+
+def extract_beats_feature_layers(model, x, padding_mask, pooling_feature):
+    bs = x.size(0)
+    with torch.no_grad():
+        _, _, attns = model.extract_features(x, padding_mask=padding_mask, need_weights=True, layer=11)
+    layer_features = []
+    for f_layer in attns[1:]:
+        features = f_layer[0].transpose(0, 1)
+        layer_features.append(pool_token_features(features, pooling_feature, model_name).cpu().unsqueeze(0))
+    return torch.cat(layer_features, 0)
+
+
+def extract_ced_feature_layers(model, feature_extractor, x, device, pooling_feature):
+    captured_layers = []
+    hooks = []
+
+    def capture_layer(_, __, output):
+        captured_layers.append(output.detach())
+
+    for block in model.encoder.blocks:
+        hooks.append(block.register_forward_hook(capture_layer))
+
+    try:
+        with torch.no_grad():
+            inputs = feature_extractor(x.detach().cpu(), sampling_rate=16000, return_tensors="pt")
+            inputs = {key: value.to(device) for key, value in inputs.items()}
+            model(**inputs)
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+    if not captured_layers:
+        raise RuntimeError("CED feature extraction did not capture any transformer layer outputs.")
+
+    layer_features = [
+        pool_token_features(layer_output, pooling_feature, model_name).cpu().unsqueeze(0)
+        for layer_output in captured_layers
+    ]
+    return torch.cat(layer_features, 0)
+
+
+def extract_m2d_feature_layers(model, x, device, pooling_feature):
+    with torch.no_grad():
+        features = model(x.to(device))
+    pooled = pool_token_features(features, pooling_feature, model_name)
+    return pooled.cpu().unsqueeze(0)
+
+
+def extract_feature_layers(model, feature_extractor, model_name, x, device, pooling_feature):
+    if is_m2d_model(model_name):
+        return extract_m2d_feature_layers(model, x, device, pooling_feature)
+    if is_ced_model(model_name):
+        return extract_ced_feature_layers(model, feature_extractor, x, device, pooling_feature)
+
+    x = x.to(device)
+    padding_mask = torch.zeros(x.shape, device=device).bool()
+    return extract_beats_feature_layers(model, x, padding_mask, pooling_feature)
+
+
 device = resolve_device(args.device)
 print(f"device used: {device}")
 strip_mps_incompatible_weight_norm(model, device)
@@ -326,23 +518,9 @@ for class_name in machine_names:
     if not os.path.exists(train_feature_filepath):
         for batch in tqdm(train_dataloader, '| feature extraction | train | %s |' % class_name):
             x = batch['input']
-            x = x.to(device)
-            bs = x.size(0)
-            padding_mask = torch.zeros(x.shape).bool()
-            padding_mask = padding_mask.to(device)
-
-            # forward
-            with torch.no_grad():
-                _, _, attns = model.extract_features(x, padding_mask=padding_mask, need_weights=True, layer=11)
-
-            # pick pooling technique
-            if temporal_pooling:
-                train_out_layers = [f_layer[0].transpose(0, 1).reshape(bs, 62, 8, -1).mean(1).cpu().unsqueeze(0) for f_layer in attns][1:] # skip the first pass: 12, bs, 496, 768 -> 12, bs, 768
-            elif spectral_pooling:
-                train_out_layers = [f_layer[0].transpose(0, 1).reshape(bs, 62, 8, -1).mean(2).cpu().unsqueeze(0) for f_layer in attns][1:] # skip the first pass: 12, bs, 496, 768 -> 12, bs, 768
-            else:
-                train_out_layers = [f_layer[0].transpose(0, 1).mean(1).cpu().unsqueeze(0) for f_layer in attns][1:] # skip the first pass: 12, bs, 496, 768 -> 12, bs, 768
-            train_feature_layers.append(torch.cat(train_out_layers, 0))
+            train_feature_layers.append(
+                extract_feature_layers(model, feature_extractor, model_name, x, device, pooling_feature)
+            )
             
         clear_device_cache(device)
         train_feature_layers = torch.cat(train_feature_layers, 1).flatten(2)
@@ -370,25 +548,11 @@ for class_name in machine_names:
         # extract test set features
         for batch in tqdm(test_dataloader, '| feature extraction | test | %s |' % class_name):
             x = batch['input']
-            x = x.to(device)
-            bs = x.size(0)
             y = batch['label']
             gt_list.extend(y.cpu().detach().numpy())
-            padding_mask = torch.zeros(x.shape).bool()
-            padding_mask = padding_mask.to(device)
-
-            # forward
-            with torch.no_grad():
-                _, _, attns = model.extract_features(x, padding_mask=padding_mask, need_weights=True, layer=11)
-
-            # pick pooling technique
-            if temporal_pooling:
-                test_out_layers = [f_layer[0].transpose(0, 1).reshape(bs, 62, 8, -1).mean(1).cpu().unsqueeze(0) for f_layer in attns][1:] # skip the first pass: 12, bs, 496, 768 -> 12, bs, 768
-            elif spectral_pooling:
-                test_out_layers = [f_layer[0].transpose(0, 1).reshape(bs, 62, 8, -1).mean(2).cpu().unsqueeze(0) for f_layer in attns][1:] # skip the first pass: 12, bs, 496, 768 -> 12, bs, 768
-            else:
-                test_out_layers = [f_layer[0].transpose(0, 1).mean(1).cpu().unsqueeze(0) for f_layer in attns][1:] # skip the first pass: 12, bs, 496, 768 -> 12, bs, 768
-            test_feature_layers.append(torch.cat(test_out_layers, 0))
+            test_feature_layers.append(
+                extract_feature_layers(model, feature_extractor, model_name, x, device, pooling_feature)
+            )
             
         clear_device_cache(device)
 
@@ -462,12 +626,24 @@ for class_name in machine_names:
             augmented_indexes = torch.arange(original_train_size, train_all_lasts.size(0))
             target_memory_indexes = torch.cat([target_memory_indexes, augmented_indexes], dim=0)
 
-        dist_matrix = calc_dist_matrix(torch.flatten(test_all_lasts, 1),
-                                    torch.flatten(train_all_lasts, 1))
-        
-        # create source and target memory banks
-        source_dist = dist_matrix[:, source_memory_indexes]
-        target_dist = dist_matrix[:, target_memory_indexes]
+        test_features = torch.flatten(test_all_lasts, 1)
+        source_memory_bank = torch.flatten(train_all_lasts[source_memory_indexes], 1)
+        target_memory_bank = torch.flatten(train_all_lasts[target_memory_indexes], 1)
+        if args.use_source_graph:
+            source_memory_bank, source_A_norm = build_source_graph_memory(
+                source_memory_bank,
+                k_graph=args.graph_k,
+                alpha=args.graph_alpha,
+                use_cosine=True,
+            )
+            print(
+                f"source graph memory enabled: H_s_graph={tuple(source_memory_bank.shape)}, "
+                f"A_norm={tuple(source_A_norm.shape)}, k={args.graph_k}, alpha={args.graph_alpha}"
+            )
+
+        # create source and target memory banks. Target memory bank remains raw.
+        source_dist = calc_dist_matrix(test_features, source_memory_bank)
+        target_dist = calc_dist_matrix(test_features, target_memory_bank)
         print(f"source_dist.size(): {source_dist.size()}")
         print(f"target_dist.size(): {target_dist.size()}")
 

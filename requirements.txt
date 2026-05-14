@@ -7,3 +7,10 @@ scipy==1.14.1
 tqdm==4.66.4
 torch==2.1.2
 torchaudio==2.1.2
+transformers==4.38.2
+tokenizers==0.15.2
+safetensors>=0.4.0
+timm==0.9.16
+nnAudio==0.3.4
+einops==0.8.2
+torchvision==0.16.2
