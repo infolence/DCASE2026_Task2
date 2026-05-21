@@ -57,8 +57,11 @@ parser.add_argument('--machines', nargs='*', default=None, help='Optional machin
 parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cpu', 'mps', 'cuda'], help='Device to run inference on')
 parser.add_argument('--ced_model_path', type=str, default=None, help='Hugging Face path or local directory for CED models')
 parser.add_argument('--use_source_graph', action="store_true", default=False, help='Enhance source memory bank with one-step KNN graph smoothing')
+parser.add_argument('--use_target_graph', action="store_true", default=False, help='Enhance target memory bank with one-step KNN graph smoothing')
+parser.add_argument('--use_joint_graph', action="store_true", default=False, help='Enhance source and target memory banks together with one joint KNN graph')
 parser.add_argument('--graph_k', type=int, default=5, help='Number of source KNN neighbors for source graph memory enhancement')
 parser.add_argument('--graph_alpha', type=float, default=0.2, help='Graph smoothing strength for source memory enhancement')
+parser.add_argument('--target_graph_alpha', type=float, default=None, help='Graph smoothing strength for target memory enhancement')
 
 args = parser.parse_args()
 model_name = args.model_name
@@ -88,6 +91,11 @@ save_official = args.save_official
 log_condition = f'DNASD_model_name{model_name}_topk{top_k}_trainsplit{train_split}_evalsplit{eval_split}_pooling{pooling_feature}_n_mix_support{n_mix_support}_alpha{alpha}'
 if args.use_source_graph:
     log_condition += f'_sourcegraph_k{args.graph_k}_alpha{args.graph_alpha}'
+if args.use_target_graph:
+    target_graph_alpha = args.graph_alpha if args.target_graph_alpha is None else args.target_graph_alpha
+    log_condition += f'_targetgraph_k{args.graph_k}_alpha{target_graph_alpha}'
+if args.use_joint_graph:
+    log_condition += f'_jointgraph_k{args.graph_k}_alpha{args.graph_alpha}'
 save_dir = f"out/{dataset_name}_test/patch_diff_{model_name}/{log_condition}/log_{time.strftime('%Y%m%d-%H%M%S')}"
 os.makedirs(save_dir, exist_ok=True)
 
@@ -255,6 +263,45 @@ def build_source_graph_memory(H_s, k_graph=5, alpha=0.2, use_cosine=True):
 
     H_s_graph_flat = (1 - alpha) * H_s_flat + alpha * (A_norm @ H_s_flat)
     return H_s_graph_flat.reshape(original_shape), A_norm
+
+
+def build_fully_connected_graph_memory(H, alpha=0.2):
+    """Apply one-step smoothing on a fully-connected graph with self-loops."""
+    if H.dim() < 2:
+        raise ValueError(f"H must have at least 2 dimensions, got shape {tuple(H.shape)}")
+    if not 0 <= alpha <= 1:
+        raise ValueError(f"target_graph_alpha must be in [0, 1], got {alpha}")
+
+    original_shape = H.shape
+    H_flat = torch.flatten(H, 1)
+    num_nodes = H_flat.size(0)
+    if num_nodes == 0:
+        raise ValueError("H must contain at least one node.")
+    if num_nodes == 1:
+        return H.clone(), torch.eye(num_nodes, device=H.device, dtype=H.dtype)
+
+    adjacency = torch.ones(num_nodes, num_nodes, device=H.device, dtype=H.dtype)
+    degree = adjacency.sum(dim=1).clamp_min(torch.finfo(H.dtype).eps)
+    degree_inv_sqrt = degree.pow(-0.5)
+    A_norm = degree_inv_sqrt[:, None] * adjacency * degree_inv_sqrt[None, :]
+
+    H_graph_flat = (1 - alpha) * H_flat + alpha * (A_norm @ H_flat)
+    return H_graph_flat.reshape(original_shape), A_norm
+
+
+def build_joint_graph_memory(H_s, H_t, k_graph=5, alpha=0.2):
+    """Build one KNN graph over source+target memory, then split smoothed banks."""
+    H_s_flat = torch.flatten(H_s, 1)
+    H_t_flat = torch.flatten(H_t, 1)
+    source_size = H_s_flat.size(0)
+    H_all = torch.cat([H_s_flat, H_t_flat], dim=0)
+    H_all_graph, A_norm = build_source_graph_memory(
+        H_all,
+        k_graph=k_graph,
+        alpha=alpha,
+        use_cosine=True,
+    )
+    return H_all_graph[:source_size], H_all_graph[source_size:], A_norm
 
 # ======== evaluation function ========
 def eval_score(gt_list, scores):
@@ -629,7 +676,19 @@ for class_name in machine_names:
         test_features = torch.flatten(test_all_lasts, 1)
         source_memory_bank = torch.flatten(train_all_lasts[source_memory_indexes], 1)
         target_memory_bank = torch.flatten(train_all_lasts[target_memory_indexes], 1)
-        if args.use_source_graph:
+        if args.use_joint_graph:
+            source_memory_bank, target_memory_bank, joint_A_norm = build_joint_graph_memory(
+                source_memory_bank,
+                target_memory_bank,
+                k_graph=args.graph_k,
+                alpha=args.graph_alpha,
+            )
+            print(
+                f"joint source-target graph memory enabled: H_s_graph={tuple(source_memory_bank.shape)}, "
+                f"H_t_graph={tuple(target_memory_bank.shape)}, A_norm={tuple(joint_A_norm.shape)}, "
+                f"k={args.graph_k}, alpha={args.graph_alpha}"
+            )
+        elif args.use_source_graph:
             source_memory_bank, source_A_norm = build_source_graph_memory(
                 source_memory_bank,
                 k_graph=args.graph_k,
@@ -640,8 +699,20 @@ for class_name in machine_names:
                 f"source graph memory enabled: H_s_graph={tuple(source_memory_bank.shape)}, "
                 f"A_norm={tuple(source_A_norm.shape)}, k={args.graph_k}, alpha={args.graph_alpha}"
             )
+        if args.use_target_graph:
+            target_alpha = args.graph_alpha if args.target_graph_alpha is None else args.target_graph_alpha
+            target_memory_bank, target_A_norm = build_source_graph_memory(
+                target_memory_bank,
+                k_graph=args.graph_k,
+                alpha=target_alpha,
+                use_cosine=True,
+            )
+            print(
+                f"target KNN graph memory enabled: H_t_graph={tuple(target_memory_bank.shape)}, "
+                f"A_norm={tuple(target_A_norm.shape)}, k={args.graph_k}, alpha={target_alpha}"
+            )
 
-        # create source and target memory banks. Target memory bank remains raw.
+        # create source and target memory banks.
         source_dist = calc_dist_matrix(test_features, source_memory_bank)
         target_dist = calc_dist_matrix(test_features, target_memory_bank)
         print(f"source_dist.size(): {source_dist.size()}")
