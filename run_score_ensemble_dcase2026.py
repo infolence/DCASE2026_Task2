@@ -20,7 +20,7 @@ def calc_dist_matrix(x, y):
     return torch.sqrt(torch.clamp(x_norm + y_norm - 2 * x @ y.T, min=0.0))
 
 
-def build_joint_graph_memory(H_s, H_t, k_graph=5, alpha=0.2):
+def build_joint_graph_memory(H_s, H_t, k_graph=5, alpha=0.2, directed=False):
     H_s = torch.flatten(H_s, 1)
     H_t = torch.flatten(H_t, 1)
     source_size = H_s.size(0)
@@ -37,7 +37,8 @@ def build_joint_graph_memory(H_s, H_t, k_graph=5, alpha=0.2):
 
     adjacency = torch.zeros(num_nodes, num_nodes, dtype=H_all.dtype, device=H_all.device)
     adjacency.scatter_(1, knn_indexes, 1.0)
-    adjacency = ((adjacency + adjacency.T) > 0).to(dtype=H_all.dtype)
+    if not directed:
+        adjacency = ((adjacency + adjacency.T) > 0).to(dtype=H_all.dtype)
     adjacency = adjacency + torch.eye(num_nodes, dtype=H_all.dtype, device=H_all.device)
 
     degree = adjacency.sum(dim=1).clamp_min(torch.finfo(H_all.dtype).eps)
@@ -47,10 +48,10 @@ def build_joint_graph_memory(H_s, H_t, k_graph=5, alpha=0.2):
     return H_graph[:source_size], H_graph[source_size:]
 
 
-def knn_score(train_features, test_features, train_source_indexes, train_target_indexes, top_k, graph_k, graph_alpha):
+def knn_score(train_features, test_features, train_source_indexes, train_target_indexes, top_k, graph_k, graph_alpha, graph_directed=False):
     source_memory = train_features[train_source_indexes]
     target_memory = train_features[train_target_indexes]
-    source_memory, target_memory = build_joint_graph_memory(source_memory, target_memory, graph_k, graph_alpha)
+    source_memory, target_memory = build_joint_graph_memory(source_memory, target_memory, graph_k, graph_alpha, directed=graph_directed)
     source_dist = calc_dist_matrix(test_features, source_memory)
     target_dist = calc_dist_matrix(test_features, target_memory)
     topk_source, _ = torch.topk(source_dist, k=top_k, dim=1, largest=False)
@@ -135,6 +136,14 @@ def load_branch_features(branch_name, dataset_name, split_name, pooling, machine
         return load_feature_layers(save_path, "beats_ft1", dataset_name, split_name, pooling, machine)
     if branch_name == "ced_tiny":
         return load_feature_layers(save_path, "ced-tiny", dataset_name, split_name, pooling, machine)
+    if branch_name == "ced_tiny_ch1":
+        return load_feature_layers(save_path, "ced-tiny_ch1", dataset_name, split_name, pooling, machine)
+    if branch_name == "ced_tiny_ch2":
+        return load_feature_layers(save_path, "ced-tiny_ch2", dataset_name, split_name, pooling, machine)
+    if branch_name == "ced_tiny_absdiff":
+        ch1 = load_feature_layers(save_path, "ced-tiny_ch1", dataset_name, split_name, pooling, machine)
+        ch2 = load_feature_layers(save_path, "ced-tiny_ch2", dataset_name, split_name, pooling, machine)
+        return torch.abs(ch1 - ch2)
     if branch_name == "m2d_clap":
         return load_feature_layers(save_path, "m2d-clap", dataset_name, split_name, pooling, machine)
     raise ValueError(f"Unsupported branch: {branch_name}")
@@ -159,6 +168,7 @@ parser.add_argument("--save_path", type=str, default="train_features")
 parser.add_argument("--top_k", type=int, default=1)
 parser.add_argument("--graph_k", type=int, default=5)
 parser.add_argument("--graph_alpha", type=float, default=0.2)
+parser.add_argument("--graph_directed", action="store_true", default=False)
 parser.add_argument("--branches", nargs="+", default=["beats_ch1", "beats_absdiff", "ced_tiny", "m2d_clap"])
 parser.add_argument("--weights", nargs="*", default=[])
 parser.add_argument("--machines", nargs="*", default=None)
@@ -173,7 +183,8 @@ if args.machines is not None:
 
 save_dir = (
     f"out/{args.dataset_name}_test/score_ensemble/"
-    f"branches{'-'.join(args.branches)}_topk{args.top_k}_jointgraph_k{args.graph_k}_alpha{args.graph_alpha}/"
+    f"branches{'-'.join(args.branches)}_topk{args.top_k}_jointgraph_k{args.graph_k}_alpha{args.graph_alpha}_"
+    f"directed{args.graph_directed}/"
     f"weights{'-'.join(args.weights) if args.weights else 'equal'}/"
     f"log_{time.strftime('%Y%m%d-%H%M%S')}"
 )
@@ -216,6 +227,7 @@ for class_name in machine_names:
                 args.top_k,
                 args.graph_k,
                 args.graph_alpha,
+                args.graph_directed,
             )
             scores = domain_wise_zscore(scores, source_list_machine)
             branch_layer_scores[branch].append(scores)
