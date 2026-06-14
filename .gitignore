@@ -1,9 +1,40 @@
-__pycache__
+# Python cache / build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local environments
+.env
+.venv/
+venv/
+env/
+
+# Datasets and generated feature caches
+datasets/
+data/
+dcase2026_dataset/
+train_features*/
+submission_features/
+
+# Experiment outputs and submission packages
 out/
-train_features*
-external/
+submission_*/
+submission_system*/
+submission_best*/
+*.zip
+
+# Pretrained checkpoints and external repositories
 pretrained/
+external/
 *.pt
 *.pth
 *.ckpt
 *.safetensors
+*.onnx
+
+# Logs and temporary files
+*.log
+.DS_Store
