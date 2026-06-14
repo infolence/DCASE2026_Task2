@@ -18,6 +18,12 @@ data/
 dcase2026_dataset/
 train_features*/
 submission_features/
+*.pkl
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.parquet
 
 # Experiment outputs and submission packages
 out/
@@ -29,12 +35,31 @@ submission_best*/
 # Pretrained checkpoints and external repositories
 pretrained/
 external/
+/BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt1.pt
 *.pt
 *.pth
 *.ckpt
 *.safetensors
 *.onnx
 
+# Raw audio and downloaded archives
+*.wav
+*.flac
+*.mp3
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.bz2
+*.xz
+*.7z
+*.rar
+
 # Logs and temporary files
 *.log
 .DS_Store
+Thumbs.db
+.ipynb_checkpoints/
+wandb/
+runs/
+tensorboard/
